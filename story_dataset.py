@@ -82,21 +82,68 @@ OUTPUT_WORDS = {
 FIRST_WORDS = {"prologo", "prologue", "intro", "introducao", "abertura"}
 LAST_WORDS = {"epilogo", "epilogue", "final", "fim", "posfacio"}
 
+# Pastas/sufixos de idioma reconhecidos (nome inteiro, sem acento/pontuação/caixa).
+# Ex.: "eng", "ESP", "pt-BR", "ptbr", "Portugues" ...
+LANG_ALIASES = {
+    "en": {"en", "eng", "english", "ingles", "enus", "engb"},
+    "es": {"es", "esp", "spa", "spanish", "espanol", "espanhol", "castellano", "eses", "esmx"},
+    "pt-BR": {"ptbr", "brpt", "br", "brazil", "brasil", "portuguesbr", "portuguesbrasil", "ptbrasil"},
+    "pt": {"pt", "por", "port", "portugues", "portuguese", "ptpt"},
+    "fr": {"fr", "fra", "fre", "french", "frances"},
+    "de": {"de", "deu", "ger", "german", "alemao"},
+    "it": {"it", "ita", "italian", "italiano"},
+    "ja": {"ja", "jp", "jpn", "japanese", "japones"},
+    "ko": {"ko", "kor", "korean", "coreano"},
+    "zh": {"zh", "chi", "zho", "chinese", "chines"},
+    "ru": {"ru", "rus", "russian", "russo"},
+}
+_LANG_LOOKUP = {alias: code for code, aliases in LANG_ALIASES.items() for alias in aliases}
+
+# Pasta de faixa de capítulos: "ch10-20", "cap 1-10", "chapters_21_30"
+RANGE_RE = re.compile(r"^(?:ch|cap|capitulos?|chapters?)[\s_.-]*(\d+)\s*(?:-|_|a|to|ate)\s*(\d+)$")
+
 MAX_FILE_BYTES = 64 * 1024 * 1024  # proteção contra zip bomb: por arquivo
+
+
+def fold(name: str) -> str:
+    """Minúsculas, sem acentos."""
+    return unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
 
 
 def tokenize(name: str) -> list[str]:
     """'Capítulo_01-Prompt' -> ['capitulo', '01', 'prompt']"""
-    s = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
-    return re.findall(r"[a-z]+|\d+", s.lower())
+    return re.findall(r"[a-z]+|\d+", fold(name))
 
 
-def work_suffix(stem: str) -> str:
+def lang_of(name: str, strict: bool = False) -> str | None:
+    """Código canônico se o NOME INTEIRO for um idioma ('pt-BR' -> 'pt-BR'). strict: ignora siglas de 2 letras."""
+    key = re.sub(r"[^a-z0-9]", "", fold(name))
+    if strict and len(key) < 3:
+        return None
+    return _LANG_LOOKUP.get(key)
+
+
+def extract_language(words: tuple, tail: str = "") -> tuple:
+    """
+    Acha idioma entre as palavras do nome do arquivo ('01_prompt_pt_br'). -> (código|None, consumidas).
+    Siglas de 2 letras (en, es, de…) só valem como ÚLTIMO trecho do nome, para não confundir com
+    palavras de títulos.
+    """
+    for i, w in enumerate(words):
+        if i + 1 < len(words) and (w + words[i + 1]) in ("ptbr", "enus", "engb", "eses", "esmx", "ptpt"):
+            return lang_of(w + words[i + 1]), {w, words[i + 1]}
+        code = lang_of(w, strict=not (w == tail and i == len(words) - 1))
+        if code:
+            return code, {w}
+    return None, set()
+
+
+def work_suffix(stem: str, skip: set = frozenset()) -> str:
     """Nome da obra embutido no arquivo ('Coração_01_prompt' -> 'Coração'), preservando caixa/acentos."""
     parts = []
     for tok in re.findall(r"[^\W\d_]+|\d+", stem):
         folded = tokenize(tok)
-        if tok.isdigit() or (folded and folded[0] in PROMPT_WORDS | OUTPUT_WORDS):
+        if tok.isdigit() or (folded and (folded[0] in PROMPT_WORDS | OUTPUT_WORDS or folded[0] in skip)):
             continue
         parts.append(tok)
     return "_".join(parts)
@@ -113,58 +160,85 @@ def parse_tokens(toks: list[str]):
     return role, nums, words
 
 
-def chapter_key(nums: tuple, words: tuple) -> tuple:
-    """Chave ordenável de um capítulo: prólogo < numerados < outros < epílogo."""
-    w = " ".join(words)
+def chapter_key(nums: tuple, words: tuple, rng: int = 0) -> tuple:
+    """Chave ordenável (rank, faixa, números, texto): prólogo < numerados < outros < epílogo."""
     if nums:
-        return (1, nums, w)
+        return (1, rng, nums, "")
+    w = " ".join(words)
     if set(words) & FIRST_WORDS:
-        return (0, (), w)
+        return (0, rng, (), w)
     if set(words) & LAST_WORDS:
-        return (3, (), w)
-    return (2, (), w)
+        return (3, rng, (), w)
+    return (2, rng, (), w)
 
 
-def classify(rel: PurePosixPath):
+def key_label(key: tuple) -> str:
+    return "_".join(map(str, key[2])) or key[3] or "?"
+
+
+@dataclass
+class Classified:
+    role: str
+    work_key: tuple  # pastas da obra (sem idioma/papel/faixa); o último item é o título
+    key: tuple
+    lang: str  # "" = desconhecido
+
+
+def classify(rel: PurePosixPath, merge_ranges: bool = True) -> Classified | None:
     """
-    Descobre (papel, obra, capítulo) de um .txt a partir do caminho dentro do zip.
-    Retorna None se não for possível. Layouts reconhecidos:
+    Descobre papel (prompt/output), obra, idioma e capítulo de um .txt pelo caminho no zip.
+    Pastas de idioma (eng, esp, ptbr…), de papel (prompt/, output/) e de faixa de capítulos
+    (ch10-20/) podem estar em qualquer nível. Layouts reconhecidos, por exemplo:
       obra/001_prompt.txt  + obra/001_output.txt
       obra/prompt_001.txt  + obra/output_001.txt
       obra/prompts/001.txt + obra/outputs/001.txt
       obra/001/prompt.txt  + obra/001/output.txt        (uma pasta por capítulo)
       obraA_001_prompt.txt (várias obras na mesma pasta: o nome vira a obra)
+      ch10-20/original/modern/Titulo/{eng,esp,ptbr}/{prompt,output}/10.txt
     """
-    dirs = list(rel.parts[:-1])
     role, nums, words = parse_tokens(tokenize(rel.stem))
-    suffix = ""
+    stem_has_role = role is not None
+    lang, dir_role, rng, keep = "", None, 0, []
+    for d in rel.parts[:-1]:
+        code = lang_of(d)
+        if code:
+            lang = code
+            continue
+        m = RANGE_RE.match(fold(d)) if merge_ranges else None
+        if m:
+            rng = rng or int(m.group(1))
+            continue
+        drole, dn, dw = parse_tokens(tokenize(d))
+        if drole and not dn and not dw:  # pasta só de papel: "prompts", "output"
+            dir_role = drole
+            continue
+        keep.append(d)
 
-    if role:
-        work = dirs
-        if not nums and not words:  # "prompt.txt": o capítulo é o nome da pasta
-            if not dirs:
-                return None
-            _, nums, words = parse_tokens(tokenize(dirs[-1]))
-            if not nums and not words:
-                return None
-            work = dirs[:-1]
-        elif nums:
-            suffix = work_suffix(rel.stem)
-    else:  # sem papel no nome do arquivo: tenta pela pasta (prompts/ outputs/)
-        if not dirs:
+    if role is None:
+        if dir_role is None:
             return None
-        drole, dn, dw = parse_tokens(tokenize(dirs[-1]))
-        if not drole or dn or dw:
+        role = dir_role
+
+    lang_words: set = set()
+    if not lang:
+        code, lang_words = extract_language(words, (tokenize(rel.stem) or [""])[-1])
+        if code:
+            lang = code
+            words = tuple(w for w in words if w not in lang_words)
+
+    suffix = ""
+    if not nums and not words:  # "prompt.txt": o capítulo é o nome da pasta
+        if not keep:
             return None
-        role, work = drole, dirs[:-1]
-        _, nums, words = parse_tokens(tokenize(rel.stem))
+        _, nums, words = parse_tokens(tokenize(keep[-1]))
         if not nums and not words:
             return None
-        if nums:
-            suffix = work_suffix(rel.stem)
+        keep = keep[:-1]
+    elif nums and stem_has_role:  # "obraA_01_prompt.txt": o nome vira a obra
+        suffix = work_suffix(rel.stem, lang_words)
 
-    work_key = tuple(work) + ((suffix,) if suffix else ())
-    return role, work_key, chapter_key(nums, words)
+    work_key = tuple(keep) + ((suffix,) if suffix else ())
+    return Classified(role, work_key, chapter_key(nums, words, rng), lang)
 
 
 def decode_text(raw: bytes) -> str:
@@ -190,24 +264,35 @@ class Chapter:
 
 @dataclass
 class Work:
-    name: str
+    name: str  # título da obra
     source: str  # nome do zip
     chapters: list[Chapter] = field(default_factory=list)
+    language: str = ""  # "" = não identificado
+    path: tuple = ()  # pastas acima da obra (ex.: ('original', 'modern'))
+
+    @property
+    def label(self) -> str:
+        return f"{self.name} [{self.language}]" if self.language else self.name
+
+    @property
+    def group(self) -> tuple:
+        """Mesma obra em idiomas diferentes = mesmo grupo (usado para não vazar traduções na validação)."""
+        return (self.path, self.name)
 
 
 @dataclass
 class Report:
     warnings: list[str] = field(default_factory=list)
     ignored_files: int = 0
+    txt_files: int = 0
 
     def warn(self, msg: str) -> None:
         self.warnings.append(msg)
 
 
-def load_zip(path: Path, report: Report, min_chars: int = 0) -> list[Work]:
-    """Lê o zip em memória (nada é extraído em disco) e devolve as obras."""
-    # (work_key, chapter_key) -> {"prompt": text, "output": text, "names": {...}}
-    slots: dict[tuple, dict] = {}
+def load_zip(path: Path, report: Report, min_chars: int = 0, merge_ranges: bool = True) -> list[Work]:
+    """Lê o zip em memória (nada é extraído em disco) e devolve as obras (uma por obra+idioma)."""
+    slots: dict[tuple, dict] = {}  # ((work_key, lang), chapter_key) -> {"prompt": ..., "output": ...}
     with zipfile.ZipFile(path) as zf:
         infos = sorted((i for i in zf.infolist() if not i.is_dir()), key=lambda i: i.filename)
         for info in infos:
@@ -219,7 +304,8 @@ def load_zip(path: Path, report: Report, min_chars: int = 0) -> list[Work]:
             if rel.suffix.lower() != ".txt":
                 report.ignored_files += 1
                 continue
-            cls = classify(rel)
+            report.txt_files += 1
+            cls = classify(rel, merge_ranges)
             if cls is None:
                 report.warn(f"{path.name}: não consegui identificar prompt/output em '{name}' (ignorado)")
                 continue
@@ -231,17 +317,15 @@ def load_zip(path: Path, report: Report, min_chars: int = 0) -> list[Work]:
             if len(raw) > MAX_FILE_BYTES:
                 report.warn(f"{path.name}: '{name}' é grande demais (> 64 MB), ignorado")
                 continue
-            role, work_key, ckey = cls
-            slot = slots.setdefault((work_key, ckey), {})
-            if role in slot:
-                report.warn(f"{path.name}: {role} duplicado para '{name}' (mantido o primeiro)")
+            slot = slots.setdefault(((cls.work_key, cls.lang), cls.key), {})
+            if cls.role in slot:
+                report.warn(f"{path.name}: {cls.role} duplicado para '{name}' (mantido o primeiro)")
                 continue
-            slot[role] = decode_text(raw)
-            slot[role + "_name"] = rel.stem
+            slot[cls.role] = decode_text(raw)
 
     by_work: dict[tuple, list[Chapter]] = {}
-    for (work_key, ckey), slot in sorted(slots.items(), key=lambda kv: (kv[0][0], kv[0][1])):
-        label = "/".join(work_key + ("_".join(map(str, ckey[1])) or ckey[2] or "?",))
+    for ((work_key, lang), ckey), slot in sorted(slots.items(), key=lambda kv: kv[0]):
+        label = "/".join(work_key + (f"[{lang}]",) if lang else work_key) + "/" + key_label(ckey)
         has_p, has_o = "prompt" in slot, "output" in slot
         if not has_p or not has_o:
             falta = "output" if has_p else "prompt"
@@ -253,15 +337,22 @@ def load_zip(path: Path, report: Report, min_chars: int = 0) -> list[Work]:
         if not slot["output"] or len(slot["output"]) < min_chars:
             report.warn(f"{path.name}: output vazio/curto demais em '{label}' (ignorado)")
             continue
-        chapter_label = "_".join(map(str, ckey[1])) or ckey[2]
-        by_work.setdefault(work_key, []).append(
-            Chapter(ckey, slot["prompt"], slot["output"], chapter_label)
+        by_work.setdefault((work_key, lang), []).append(
+            Chapter(ckey, slot["prompt"], slot["output"], key_label(ckey))
         )
 
+    # pasta "embrulho" comum a todas as obras (ex.: bimbo-story/) não é informação útil
+    keys = list(by_work)
+    drop_first = bool(keys) and all(len(k[0]) >= 2 and k[0][0] == keys[0][0][0] for k in keys)
+
     works = []
-    for work_key, chapters in by_work.items():
+    for (work_key, lang), chapters in by_work.items():
         chapters.sort(key=lambda c: c.key)
-        works.append(Work("/".join(work_key) or path.stem, path.name, chapters))
+        title = work_key[-1] if work_key else path.stem
+        parent = work_key[:-1]
+        if drop_first:
+            parent = parent[1:]
+        works.append(Work(title, path.name, chapters, lang, tuple(parent)))
     return works
 
 
@@ -321,6 +412,8 @@ def build_records(work: Work, cfg: Config, report: Report) -> list[dict]:
         tokens = sys_t + sum(cost[first : last + 1])
         meta = {
             "work": work.name,
+            "language": work.language or None,
+            "path": list(work.path),
             "source": work.source,
             "chapters": [first + 1, last + 1] if cfg.mode == "work" else [target + 1, target + 1],
             "total_chapters": n,
@@ -369,16 +462,17 @@ def render(rec: dict, cfg: Config) -> dict:
 
 
 def split_works(works: list[Work], frac: float, seed: int, report: Report):
-    """Separa treino/validação POR OBRA (evita vazamento entre capítulos da mesma história)."""
+    """Separa treino/validação POR OBRA (todas as traduções de uma obra ficam do mesmo lado)."""
     if frac <= 0:
         return works, []
-    if len(works) < 2:
+    groups = sorted({w.group for w in works})
+    if len(groups) < 2:
         report.warn("Validação ignorada: é preciso ter pelo menos 2 obras para separar por obra.")
         return works, []
-    shuffled = works[:]
-    random.Random(seed).shuffle(shuffled)
-    n_val = min(len(works) - 1, max(1, round(len(works) * frac)))
-    return shuffled[n_val:], shuffled[:n_val]
+    random.Random(seed).shuffle(groups)
+    n_val = min(len(groups) - 1, max(1, round(len(groups) * frac)))
+    val_groups = set(groups[:n_val])
+    return [w for w in works if w.group not in val_groups], [w for w in works if w.group in val_groups]
 
 
 def write_jsonl(path: Path, rows: list[dict]) -> None:
@@ -549,6 +643,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-chars", type=int, default=0, help="descarta capítulos cujo output tenha menos caracteres")
     p.add_argument("--val", type=float, help="fração de OBRAS para validation.jsonl (ex.: 0.1)")
     p.add_argument("--seed", type=int, default=42, help="semente do sorteio de validação")
+    p.add_argument("--split-languages", action=argparse.BooleanOptionalAction, default=None,
+                   help="grava um train.jsonl por idioma (pastas en/, es/, pt-br/…); padrão: sim se houver mais de um idioma")
+    p.add_argument("--languages", help="só inclui estes idiomas, separados por vírgula (ex.: ptbr,en)")
+    p.add_argument("--no-merge-ranges", action="store_true",
+                   help="não junta pastas de faixa de capítulos (ch1-10, ch10-20…) na mesma obra")
     p.add_argument("--no-meta", action="store_true", help="não inclui o campo 'meta' nas linhas")
     p.add_argument("--dry-run", action="store_true", help="só mostra o que foi detectado, sem gerar arquivos")
     p.add_argument("-y", "--yes", action="store_true", help="não faz perguntas; usa padrões/flags")
@@ -560,15 +659,24 @@ def fmt_int(n: int) -> str:
     return f"{n:,}".replace(",", ".")
 
 
+def lang_dirname(code: str) -> str:
+    return code.lower() if code else "und"
+
+
 def print_detection(works: list[Work], report: Report) -> None:
-    print()
-    print(bold("Detectado:"))
-    width = max((len(w.name) for w in works), default=10)
-    width = min(max(width, 8), 50)
-    for w in works:
+    if works:
+        print()
+        print(bold("Detectado:"))
+    labels = [w.label for w in works]
+    width = min(max([len(x) for x in labels] + [8]), 50)
+    for w, label in zip(works, labels):
         chars = sum(len(c.prompt) + len(c.output) for c in w.chapters)
         first, last = w.chapters[0].label, w.chapters[-1].label
-        print(f"  • {w.name[:width]:<{width}}  {len(w.chapters):>4} cap.  ({first} → {last})  {fmt_int(chars)} caracteres")
+        where = dim(f"  {'/'.join(w.path)}") if w.path else ""
+        print(f"  • {label[:width]:<{width}}  {len(w.chapters):>4} cap.  ({first} → {last})  {fmt_int(chars)} caracteres{where}")
+    langs = sorted({w.language or "?" for w in works})
+    if works and langs != ["?"]:
+        print(dim(f"  idiomas: {', '.join(langs)}"))
     if report.warnings:
         print()
         print(yellow(f"Avisos ({len(report.warnings)}):"))
@@ -602,7 +710,7 @@ def main(argv: list[str] | None = None) -> int:
     works: list[Work] = []
     for z in zips:
         try:
-            found = load_zip(z, report, args.min_chars)
+            found = load_zip(z, report, args.min_chars, not args.no_merge_ranges)
         except zipfile.BadZipFile as e:
             print(red(f"✗ zip corrompido ({z.name}): {e}"), file=sys.stderr)
             return 2
@@ -610,11 +718,28 @@ def main(argv: list[str] | None = None) -> int:
 
     if not works:
         print_detection([], report)
-        print(red("\nNenhum par prompt/output encontrado."), file=sys.stderr)
-        print("Nomeie os arquivos assim (dentro de uma pasta por obra, ou na raiz do zip):\n"
-              "  001_prompt.txt + 001_output.txt   |   prompt_01.txt + output_01.txt   |\n"
-              "  prompts/01.txt + outputs/01.txt   |   cap01/prompt.txt + cap01/output.txt", file=sys.stderr)
+        if report.txt_files == 0:
+            print(red("\nO zip não contém nenhum arquivo .txt (só pastas ou outros formatos)."), file=sys.stderr)
+        else:
+            print(red("\nNenhum par prompt/output encontrado."), file=sys.stderr)
+            print("Nomeie os arquivos assim (dentro de uma pasta por obra, ou na raiz do zip):\n"
+                  "  001_prompt.txt + 001_output.txt   |   prompt_01.txt + output_01.txt   |\n"
+                  "  prompts/01.txt + outputs/01.txt   |   cap01/prompt.txt + cap01/output.txt\n"
+                  "  Obra/eng/prompt/01.txt + Obra/eng/output/01.txt  (idioma em pasta)", file=sys.stderr)
         return 1
+
+    if args.languages:
+        wanted = set()
+        for item in args.languages.split(","):
+            code = lang_of(item.strip())
+            if not code:
+                print(red(f"✗ idioma desconhecido em --languages: {item!r}"), file=sys.stderr)
+                return 2
+            wanted.add(code)
+        works = [w for w in works if w.language in wanted]
+        if not works:
+            print(red("✗ nenhuma obra nos idiomas pedidos"), file=sys.stderr)
+            return 1
 
     print_detection(works, report)
     if args.dry_run:
@@ -669,6 +794,14 @@ def main(argv: list[str] | None = None) -> int:
         print(red("✗ --val deve estar entre 0 e 1"), file=sys.stderr)
         return 2
 
+    n_langs = len({w.language for w in works})
+    split_langs = args.split_languages
+    if split_langs is None:
+        split_langs = n_langs > 1
+        if interactive and n_langs > 1:
+            ans = ask("Separar a saída por idioma (uma pasta por idioma)? (S/n)", "S").lower()
+            split_langs = ans not in ("n", "nao", "não", "no")
+
     # ---- geração ---------------------------------------------------------
     train_works, val_works = split_works(works, val, args.seed, report)
 
@@ -677,8 +810,6 @@ def main(argv: list[str] | None = None) -> int:
         for w in ws:
             out.extend(build_records(w, cfg, report))
         return out
-
-    train_recs, val_recs = collect(train_works), collect(val_works)
 
     if args.output:
         out_dir = Path(args.output).expanduser()
@@ -691,9 +822,13 @@ def main(argv: list[str] | None = None) -> int:
         out_dir = pick_output_dir(Path.cwd() / out_dir.name)
         out_dir.mkdir(parents=True, exist_ok=True)
 
-    write_jsonl(out_dir / "train.jsonl", [render(r, cfg) for r in train_recs])
-    if val_recs:
-        write_jsonl(out_dir / "validation.jsonl", [render(r, cfg) for r in val_recs])
+    # partes: [(subpasta, treino, validação)]; "" = tudo junto na pasta de saída
+    if split_langs:
+        codes = sorted({w.language for w in works})
+        parts = [(lang_dirname(c), [w for w in train_works if w.language == c],
+                  [w for w in val_works if w.language == c]) for c in codes]
+    else:
+        parts = [("", train_works, val_works)]
 
     info = {
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
@@ -702,28 +837,41 @@ def main(argv: list[str] | None = None) -> int:
             "mode": cfg.mode, "format": cfg.fmt, "system": cfg.system,
             "max_tokens": cfg.max_tokens, "context": cfg.context,
             "chars_per_token": cfg.chars_per_token, "val": val, "seed": args.seed,
+            "split_languages": split_langs,
         },
-        "train": compute_stats(train_works, train_recs, cfg.chars_per_token),
-        "validation": compute_stats(val_works, val_recs, cfg.chars_per_token) if val_recs else None,
+        "parts": {},
         "warnings": report.warnings,
     }
-    (out_dir / "dataset_info.json").write_text(json.dumps(info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-    # ---- resumo ----------------------------------------------------------
-    t = info["train"]
     print()
     print(green(bold("✓ Dataset gerado!")))
-    print(f"  pasta:        {out_dir}")
-    print(f"  train.jsonl:  {fmt_int(t['records'])} exemplos  ({t['works']} obras, {fmt_int(t['chapters'])} capítulos)")
-    if val_recs:
-        v = info["validation"]
-        print(f"  validation:   {fmt_int(v['records'])} exemplos  ({v['works']} obras, {fmt_int(v['chapters'])} capítulos)")
-    print(f"  tokens (~):   {fmt_int(t['approx_tokens_unique'])} únicos · maior exemplo ≈ {fmt_int(t['approx_tokens_longest_record'])}")
+    print(f"  pasta: {out_dir}")
+    for sub, tw, vw in parts:
+        target = out_dir / sub if sub else out_dir
+        target.mkdir(parents=True, exist_ok=True)
+        t_recs, v_recs = collect(tw), collect(vw)
+        write_jsonl(target / "train.jsonl", [render(r, cfg) for r in t_recs])
+        if v_recs:
+            write_jsonl(target / "validation.jsonl", [render(r, cfg) for r in v_recs])
+        st = compute_stats(tw, t_recs, cfg.chars_per_token)
+        info["parts"][sub or "all"] = {
+            "train": st,
+            "validation": compute_stats(vw, v_recs, cfg.chars_per_token) if v_recs else None,
+        }
+        label = f"{sub}/train.jsonl" if sub else "train.jsonl"
+        print(f"  {label:<22} {fmt_int(st['records'])} exemplos  ({st['works']} obras, {fmt_int(st['chapters'])} cap., "
+              f"~{fmt_int(st['approx_tokens_unique'])} tokens, maior ≈ {fmt_int(st['approx_tokens_longest_record'])})")
+        if v_recs:
+            sv = info["parts"][sub or "all"]["validation"]
+            vlabel = f"{sub}/validation.jsonl" if sub else "validation.jsonl"
+            print(f"  {vlabel:<22} {fmt_int(sv['records'])} exemplos  ({sv['works']} obras, {fmt_int(sv['chapters'])} cap.)")
+    (out_dir / "dataset_info.json").write_text(json.dumps(info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
     print(f"  modo/formato: {cfg.mode} / {cfg.fmt}")
     if report.warnings:
-        print(yellow(f"  avisos:       {len(report.warnings)} (veja dataset_info.json)"))
+        print(yellow(f"  avisos: {len(report.warnings)} (veja dataset_info.json)"))
+    first = (out_dir / parts[0][0] / "train.jsonl") if parts[0][0] else (out_dir / "train.jsonl")
     print(dim("\n  from datasets import load_dataset\n"
-              f"  ds = load_dataset('json', data_files='{out_dir / 'train.jsonl'}')"))
+              f"  ds = load_dataset('json', data_files='{first}')"))
     return 0
 
 

@@ -114,6 +114,79 @@ class ClassifyLayouts(unittest.TestCase):
         self.assertTrue(rep.warnings)
 
 
+class LanguageLayouts(unittest.TestCase):
+    def setUp(self):
+        self._t = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._t.name)
+
+    def tearDown(self):
+        self._t.cleanup()
+
+    def bimbo(self, extra=None):
+        files = {}
+        for rng, nums in (("ch1-10", (1, 2)), ("ch10-20", (10, 11))):
+            for lang in ("eng", "esp", "ptbr"):
+                for n in nums:
+                    for role in ("prompt", "output"):
+                        files[f"bimbo-story/{rng}/original/modern/My Fic/{lang}/{role}/{n}.txt"] = f"{lang}-{role}-{n}"
+        files.update(extra or {})
+        return make_zip(self.tmp, files, "bimbo-story.zip")
+
+    def test_language_folders_and_ranges(self):
+        works, rep = load(self.bimbo())
+        self.assertEqual(rep.warnings, [])
+        by_lang = {w.language: w for w in works}
+        self.assertEqual(set(by_lang), {"en", "es", "pt-BR"})
+        w = by_lang["pt-BR"]
+        self.assertEqual(w.name, "My Fic")
+        self.assertEqual(w.path, ("original", "modern"))
+        self.assertEqual([c.output for c in w.chapters], [f"ptbr-output-{n}" for n in (1, 2, 10, 11)])
+
+    def test_ranges_can_be_kept_apart(self):
+        report = sd.Report()
+        works = sd.load_zip(self.bimbo(), report, merge_ranges=False)
+        self.assertEqual(len(works), 6)  # 2 faixas x 3 idiomas
+
+    def test_language_in_file_name_and_role_inside_language(self):
+        works, _ = load(make_zip(self.tmp, {
+            "obra/01_prompt_pt-br.txt": "p", "obra/01_output_pt-br.txt": "o",
+            "obra/01_prompt_EN.txt": "p", "obra/01_output_EN.txt": "o",
+            "Titulo/eng/prompt/1.txt": "p", "Titulo/eng/output/1.txt": "o",
+        }))
+        self.assertEqual(sorted((w.name, w.language) for w in works),
+                         [("Titulo", "en"), ("obra", "en"), ("obra", "pt-BR")])
+
+    def test_only_folders_zip(self):
+        report = sd.Report()
+        z = make_zip(self.tmp, {"a/": "", "a/eng/": ""})
+        self.assertEqual(sd.load_zip(z, report), [])
+        self.assertEqual(report.txt_files, 0)
+
+    def test_split_by_language_output_and_val_keeps_translations_together(self):
+        extra = {}
+        for role in ("prompt", "output"):
+            extra[f"bimbo-story/ch1-10/original/modern/Other/eng/{role}/1.txt"] = role
+        z = self.bimbo(extra)
+        out = self.tmp / "out"
+        self.assertEqual(sd.main([str(z), "-y", "-o", str(out), "--val", "0.5", "--seed", "1"]), 0)
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ["dataset_info.json", "en", "es", "pt-br"])
+        has_val = {d: (out / d / "validation.jsonl").exists() for d in ("en", "es", "pt-br")}
+        # "My Fic" (3 idiomas) ou "Other" (só en) vai para validação, nunca separados por idioma
+        self.assertIn(has_val, ({"en": True, "es": True, "pt-br": True}, {"en": True, "es": False, "pt-br": False}))
+        rec = json.loads((out / "pt-br" / "train.jsonl").read_text(encoding="utf-8").splitlines()[0]) \
+            if not has_val["pt-br"] else None
+        if rec:
+            self.assertEqual(rec["meta"]["language"], "pt-BR")
+
+    def test_no_split_and_language_filter(self):
+        z = self.bimbo()
+        out = self.tmp / "o2"
+        sd.main([str(z), "-y", "-o", str(out), "--no-split-languages", "--languages", "ptbr,eng"])
+        rows = [json.loads(l) for l in (out / "train.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(sorted(r["meta"]["language"] for r in rows), ["en", "pt-BR"])
+        self.assertEqual(sd.main([str(z), "-y", "-o", str(out), "--languages", "klingon"]), 2)
+
+
 class Building(unittest.TestCase):
     def work(self, n=4, size=70):
         chs = [sd.Chapter((1, (i,), ""), f"prompt {i}", "x" * size, str(i)) for i in range(1, n + 1)]

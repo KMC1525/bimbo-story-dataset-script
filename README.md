@@ -28,8 +28,20 @@ O pareamento é feito pelo **nome** (sem diferenciar maiúsculas/acentos) e o ca
 | pastas por papel | `fic/prompts/01.txt` + `fic/outputs/01.txt` |
 | pasta por capítulo | `fic/cap01/prompt.txt` + `fic/cap01/output.txt` |
 | várias obras numa pasta | `obraA_01_prompt.txt`, `obraB_01_prompt.txt`… |
+| **idioma + papel em pastas** | `Titulo/eng/prompt/10.txt` + `Titulo/eng/output/10.txt` |
+| árvore profunda | `bimbo-story/ch10-20/original/modern/Titulo/{eng,esp,ptbr}/{prompt,output}/10.txt` |
 
 Palavras de **prompt**: `prompt`, `input`, `entrada`, `pedido`, `instrucao`, `user`… Palavras de **output**: `output`, `resposta`, `saida`, `capitulo`, `chapter`, `assistant`… (veja `PROMPT_WORDS`/`OUTPUT_WORDS` no script). Um zip com várias pastas gera várias obras. Os capítulos são ordenados numericamente (`2` antes de `10`); `prologo`/`intro` vêm antes e `epilogo`/`final` depois. Arquivos sem par, vazios, ocultos (`.DS_Store`, `__MACOSX`) ou que não sejam `.txt` são ignorados — os problemas aparecem como avisos e ficam em `dataset_info.json`. Codificações UTF‑8 (com/sem BOM) e Windows‑1252 são aceitas.
+
+## Idiomas e pastas intermediárias
+
+Pastas de **idioma**, de **papel** (`prompt/`, `output/`) e de **faixa de capítulos** (`ch10-20/`) podem estar em qualquer nível do caminho; tudo que sobra acima do título vira o campo `meta.path` (ex.: `["original","modern"]`), e a última pasta antes do idioma é o título da obra.
+
+- **Idiomas reconhecidos** (nome inteiro da pasta, sem diferenciar caixa/acento/hífen): `en/eng/english`, `es/esp/spa/espanol`, `ptbr/pt-BR/br`, `pt/por/portugues`, `fr`, `de`, `it`, `ja`, `ko`, `zh`, `ru`. Também vale no nome do arquivo (`01_prompt_pt-br.txt`; siglas de 2 letras só como último trecho do nome). Cada obra+idioma vira uma história independente, com `meta.language` (`en`, `es`, `pt-BR`…).
+- **Separar por idioma** (`--split-languages`, padrão quando há mais de um idioma): a saída vira `en/train.jsonl`, `es/train.jsonl`, `pt-br/train.jsonl`… Com `--no-split-languages` tudo vai num só arquivo (o idioma fica em `meta.language`). `--languages ptbr,en` filtra quais idiomas entram.
+- **Validação** (`--val`) separa por título: todas as traduções de uma obra ficam do mesmo lado, para a tradução do treino não vazar para a validação.
+- **Faixas de capítulos** (`ch1-10/`, `ch10-20/`…) da mesma obra são unidas numa história contínua, ordenadas pela faixa e depois pelo número (`--no-merge-ranges` mantém cada faixa separada). Se duas faixas repetirem o mesmo capítulo (ex.: o 10 em ambas), ele entra duas vezes — remova o duplicado do zip.
+- Prompt e output de um capítulo precisam estar no mesmo idioma (a pasta de idioma vale para os dois).
 
 ## Modos (`-m`)
 
@@ -47,15 +59,21 @@ Palavras de **prompt**: `prompt`, `input`, `entrada`, `pedido`, `instrucao`, `us
 - `sharegpt` — `{"conversations":[{"from":"system|human|gpt","value":…}], "meta":{…}}`
 - `prompt-completion` — `{"prompt":[…mensagens…], "completion":[{"role":"assistant",…}], "meta":{…}}` (conversacional do TRL; só `chapter`/`flat`, a perda fica apenas no capítulo final)
 
-Outras opções: `-s "system prompt"` ou `-s @arquivo.txt`, `--val 0.1` (validação separada **por obra**, precisa de ≥ 2 obras), `--seed`, `--min-chars`, `--no-meta`, `-y` (sem perguntas).
+Outras opções: `--split-languages`, `--languages`, `--no-merge-ranges`, `-s "system prompt"` ou `-s @arquivo.txt`, `--val 0.1` (validação separada **por obra**, precisa de ≥ 2 obras), `--seed`, `--min-chars`, `--no-meta`, `-y` (sem perguntas).
 
 ## Saída
 
 ```
 minha_fic_dataset/
-├── train.jsonl
+├── train.jsonl           # (sem separar por idioma)
 ├── validation.jsonl      # só com --val
 └── dataset_info.json     # config, estatísticas e avisos
+
+bimbo-story_dataset/      # separado por idioma
+├── en/    train.jsonl [validation.jsonl]
+├── es/    train.jsonl [validation.jsonl]
+├── pt-br/ train.jsonl [validation.jsonl]
+└── dataset_info.json
 ```
 
 ```python
