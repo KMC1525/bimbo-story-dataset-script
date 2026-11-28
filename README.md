@@ -33,6 +33,14 @@ O pareamento é feito pelo **nome** (sem diferenciar maiúsculas/acentos) e o ca
 
 Palavras de **prompt**: `prompt`, `input`, `entrada`, `pedido`, `instrucao`, `user`… Palavras de **output**: `output`, `resposta`, `saida`, `capitulo`, `chapter`, `assistant`… (veja `PROMPT_WORDS`/`OUTPUT_WORDS` no script). Um zip com várias pastas gera várias obras. Os capítulos são ordenados numericamente (`2` antes de `10`); `prologo`/`intro` vêm antes e `epilogo`/`final` depois. Arquivos sem par, vazios, ocultos (`.DS_Store`, `__MACOSX`) ou que não sejam `.txt` são ignorados — os problemas aparecem como avisos e ficam em `dataset_info.json`. Codificações UTF‑8 (com/sem BOM) e Windows‑1252 são aceitas.
 
+## Arquivos `.docx`
+
+O zip pode ter `.txt`, `.docx` ou os dois misturados. Os `.docx` são **convertidos para texto antes de gerar o dataset** (só biblioteca padrão, sem Word/LibreOffice): parágrafos viram linhas, tabelas viram linhas com células separadas por TAB, quebras de linha e tabs são mantidos, texto apagado em "controlar alterações" é descartado e caixas de texto/imagens/cabeçalhos/rodapés/notas são ignorados. Formatação (negrito, itálico, títulos) não é preservada, e mais de 1 linha em branco seguida é reduzida a 1.
+
+- Os `.txt` gerados são salvos em `<saída>/txt_convertidos/` (mesma estrutura de pastas do zip) para você conferir; use `--no-save-txt` para não salvar.
+- Se existirem `01_prompt.txt` e `01_prompt.docx`, vale o `.txt`.
+- `.doc` (formato antigo do Word) não é convertido: aparece um aviso — salve como `.docx`. Arquivos temporários do Word (`~$…`) são ignorados, e `.docx` corrompidos viram aviso sem interromper o resto.
+
 ## Idiomas e pastas intermediárias
 
 Pastas de **idioma**, de **papel** (`prompt/`, `output/`) e de **faixa de capítulos** (`ch10-20/`) podem estar em qualquer nível do caminho; tudo que sobra acima do título vira o campo `meta.path` (ex.: `["original","modern"]`), e a última pasta antes do idioma é o título da obra.
@@ -68,7 +76,7 @@ O título original fica em `meta.title`, e `dataset_info.json` lista todas as ob
 - `sharegpt` — `{"conversations":[{"from":"system|human|gpt","value":…}], "meta":{…}}`
 - `prompt-completion` — `{"prompt":[…mensagens…], "completion":[{"role":"assistant",…}], "meta":{…}}` (conversacional do TRL; só `chapter`/`flat`, a perda fica apenas no capítulo final)
 
-Outras opções: `--split-languages`, `--languages`, `--no-merge-ranges`, `-s "system prompt"` ou `-s @arquivo.txt`, `--val 0.1` (validação separada **por obra**, precisa de ≥ 2 obras), `--seed`, `--min-chars`, `--no-meta`, `-y` (sem perguntas).
+Outras opções: `--no-save-txt`, `--split-languages`, `--languages`, `--no-merge-ranges`, `-s "system prompt"` ou `-s @arquivo.txt`, `--val 0.1` (validação separada **por obra**, precisa de ≥ 2 obras), `--seed`, `--min-chars`, `--no-meta`, `-y` (sem perguntas).
 
 ## Saída
 

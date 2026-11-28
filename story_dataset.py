@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import io
 import json
 import math
 import os
@@ -23,6 +24,7 @@ import re
 import shlex
 import sys
 import unicodedata
+import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -242,6 +244,11 @@ def classify(rel: PurePosixPath, merge_ranges: bool = True) -> Classified | None
     return Classified(role, work_key, chapter_key(nums, words, rng), lang)
 
 
+def clean_text(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
+    return text.strip()
+
+
 def decode_text(raw: bytes) -> str:
     for enc in ("utf-8-sig", "cp1252"):
         try:
@@ -251,8 +258,82 @@ def decode_text(raw: bytes) -> str:
             continue
     else:
         text = raw.decode("latin-1")
-    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
-    return text.strip()
+    return clean_text(text)
+
+
+# --- .docx -> texto (só stdlib: um .docx é um zip com word/document.xml) -------------------- #
+
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+# elementos dentro de parágrafo cujo conteúdo não é texto corrido (caixas de texto, imagens, notas…)
+_SKIP_INLINE = {"drawing", "pict", "AlternateContent", "object", "footnoteReference", "endnoteReference",
+                "instrText", "delText", "del", "moveFrom"}
+_BLOCK_CONTAINERS = {"body", "sdt", "sdtContent", "tbl", "tr", "tc", "ins", "moveTo", "customXml", "smartTag"}
+
+
+def _local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _inline_text(el) -> str:
+    out = []
+    for ch in el:
+        name = _local(ch.tag)
+        if name in _SKIP_INLINE:
+            continue
+        if name == "t":
+            out.append(ch.text or "")
+        elif name == "tab":
+            out.append("\t")
+        elif name in ("br", "cr"):
+            out.append("\n")
+        elif name == "noBreakHyphen":
+            out.append("-")
+        else:  # r, hyperlink, ins, smartTag, fldSimple, sdt/sdtContent…
+            out.append(_inline_text(ch))
+    return "".join(out)
+
+
+def _blocks(el):
+    for ch in el:
+        name = _local(ch.tag)
+        if name == "p":
+            yield _inline_text(ch)
+        elif name == "tr":  # linha de tabela: células separadas por TAB
+            cells = []
+            for tc in ch:
+                if _local(tc.tag) == "tc":
+                    cells.append(" ".join(b for b in _blocks(tc) if b.strip()))
+            yield "\t".join(cells)
+        elif name in _BLOCK_CONTAINERS:
+            yield from _blocks(ch)
+
+
+def docx_to_text(raw: bytes) -> str:
+    """Extrai o texto do corpo de um .docx (parágrafos, tabelas, quebras e tabs). ValueError se inválido."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            info = zf.getinfo("word/document.xml")
+            if info.file_size > MAX_FILE_BYTES:
+                raise ValueError("document.xml grande demais")
+            with zf.open(info) as fh:
+                xml = fh.read(MAX_FILE_BYTES + 1)
+    except KeyError:
+        raise ValueError("não é um .docx válido (sem word/document.xml)")
+    except zipfile.BadZipFile:
+        raise ValueError("não é um .docx válido (zip corrompido ou arquivo .doc antigo)")
+    if len(xml) > MAX_FILE_BYTES:
+        raise ValueError("document.xml grande demais")
+    if b"<!DOCTYPE" in xml or b"<!ENTITY" in xml:  # defesa contra XML bomb / entidades externas
+        raise ValueError("XML com DTD/entidades não é aceito")
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError as e:
+        raise ValueError(f"XML inválido: {e}")
+    body = root.find(f"{_W}body")
+    text = "\n".join(_blocks(body if body is not None else root))
+    text = re.sub(r"[ \t]+\n", "\n", text)       # espaços no fim das linhas
+    text = re.sub(r"\n{3,}", "\n\n", text)        # no máx. 1 linha em branco seguida
+    return clean_text(text)
 
 
 @dataclass
@@ -310,7 +391,8 @@ def assign_work_ids(works: list[Work]) -> None:
 class Report:
     warnings: list[str] = field(default_factory=list)
     ignored_files: int = 0
-    txt_files: int = 0
+    txt_files: int = 0  # .txt + .docx candidatos
+    converted: dict = field(default_factory=dict)  # (zip, caminho no zip) -> texto convertido de .docx
 
     def warn(self, msg: str) -> None:
         self.warnings.append(msg)
@@ -320,14 +402,20 @@ def load_zip(path: Path, report: Report, min_chars: int = 0, merge_ranges: bool 
     """Lê o zip em memória (nada é extraído em disco) e devolve as obras (uma por obra+idioma)."""
     slots: dict[tuple, dict] = {}  # ((work_key, lang), chapter_key) -> {"prompt": ..., "output": ...}
     with zipfile.ZipFile(path) as zf:
-        infos = sorted((i for i in zf.infolist() if not i.is_dir()), key=lambda i: i.filename)
+        # .txt vem antes do .docx de mesmo nome (se existirem os dois, vale o .txt)
+        infos = sorted((i for i in zf.infolist() if not i.is_dir()),
+                       key=lambda i: (i.filename.rsplit(".", 1)[0], i.filename.lower().endswith(".docx"), i.filename))
         for info in infos:
             name = info.filename
             parts = PurePosixPath(name.replace("\\", "/")).parts
-            if any(p.startswith(".") or p == "__MACOSX" for p in parts):
+            if any(p.startswith(".") or p.startswith("~$") or p == "__MACOSX" for p in parts):
                 continue
             rel = PurePosixPath(*parts)
-            if rel.suffix.lower() != ".txt":
+            ext = rel.suffix.lower()
+            if ext == ".doc":
+                report.warn(f"{path.name}: '{name}' é .doc (formato antigo, não convertido) — salve como .docx")
+                continue
+            if ext not in (".txt", ".docx"):
                 report.ignored_files += 1
                 continue
             report.txt_files += 1
@@ -347,7 +435,16 @@ def load_zip(path: Path, report: Report, min_chars: int = 0, merge_ranges: bool 
             if cls.role in slot:
                 report.warn(f"{path.name}: {cls.role} duplicado para '{name}' (mantido o primeiro)")
                 continue
-            slot[cls.role] = decode_text(raw)
+            if ext == ".docx":
+                try:
+                    text = docx_to_text(raw)
+                except ValueError as e:
+                    report.warn(f"{path.name}: '{name}' não pôde ser convertido: {e} (ignorado)")
+                    continue
+                report.converted[(path.name, rel.as_posix())] = text
+            else:
+                text = decode_text(raw)
+            slot[cls.role] = text
 
     by_work: dict[tuple, list[Chapter]] = {}
     for ((work_key, lang), ckey), slot in sorted(slots.items(), key=lambda kv: kv[0]):
@@ -679,6 +776,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--languages", help="só inclui estes idiomas, separados por vírgula (ex.: ptbr,en)")
     p.add_argument("--no-merge-ranges", action="store_true",
                    help="não junta pastas de faixa de capítulos (ch1-10, ch10-20…) na mesma obra")
+    p.add_argument("--no-save-txt", action="store_true",
+                   help="não salva em disco os .txt convertidos a partir de .docx (padrão: salva em txt_convertidos/)")
     p.add_argument("--no-meta", action="store_true", help="não inclui o campo 'meta' nas linhas")
     p.add_argument("--dry-run", action="store_true", help="só mostra o que foi detectado, sem gerar arquivos")
     p.add_argument("-y", "--yes", action="store_true", help="não faz perguntas; usa padrões/flags")
@@ -749,10 +848,12 @@ def main(argv: list[str] | None = None) -> int:
         works.extend(found)
 
     assign_work_ids(works)
+    if report.converted:
+        print(cyan(f"↻ {len(report.converted)} arquivo(s) .docx convertido(s) para texto antes de gerar o dataset"))
     if not works:
         print_detection([], report)
         if report.txt_files == 0:
-            print(red("\nO zip não contém nenhum arquivo .txt (só pastas ou outros formatos)."), file=sys.stderr)
+            print(red("\nO zip não contém nenhum arquivo .txt/.docx (só pastas ou outros formatos)."), file=sys.stderr)
         else:
             print(red("\nNenhum par prompt/output encontrado."), file=sys.stderr)
             print("Nomeie os arquivos assim (dentro de uma pasta por obra, ou na raiz do zip):\n"
@@ -855,6 +956,18 @@ def main(argv: list[str] | None = None) -> int:
         out_dir = pick_output_dir(Path.cwd() / out_dir.name)
         out_dir.mkdir(parents=True, exist_ok=True)
 
+    converted_dir = None
+    if report.converted and not args.no_save_txt:
+        converted_dir = out_dir / "txt_convertidos"
+        multi = len({k[0] for k in report.converted}) > 1
+        for (zname, rel), text in report.converted.items():
+            parts_ = [x for x in PurePosixPath(rel).with_suffix(".txt").parts if x not in ("", ".", "..", "/")]
+            if multi:
+                parts_.insert(0, Path(zname).stem)
+            dest = converted_dir.joinpath(*parts_)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(text + "\n", encoding="utf-8")
+
     # partes: [(subpasta, treino, validação)]; "" = tudo junto na pasta de saída
     if split_langs:
         codes = sorted({w.language for w in works})
@@ -877,6 +990,7 @@ def main(argv: list[str] | None = None) -> int:
              "path": list(w.path), "chapters": len(w.chapters), "source": w.source}
             for w in works
         ],
+        "docx_converted": sorted(f"{z}:{r}" for z, r in report.converted),
         "parts": {},
         "warnings": report.warnings,
     }
@@ -904,6 +1018,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {vlabel:<22} {fmt_int(sv['records'])} exemplos  ({sv['works']} obras, {fmt_int(sv['chapters'])} cap.)")
     (out_dir / "dataset_info.json").write_text(json.dumps(info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+    if converted_dir:
+        print(f"  .docx → .txt:  {len(report.converted)} arquivo(s) salvos em {converted_dir}")
     print(f"  modo/formato: {cfg.mode} / {cfg.fmt}")
     if report.warnings:
         print(yellow(f"  avisos: {len(report.warnings)} (veja dataset_info.json)"))

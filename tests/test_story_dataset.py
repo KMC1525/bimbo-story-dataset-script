@@ -216,6 +216,90 @@ class LanguageLayouts(unittest.TestCase):
         self.assertEqual(sd.main([str(z), "-y", "-o", str(out), "--languages", "klingon"]), 2)
 
 
+W_NS = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+
+
+def make_docx(body_xml: str, extra: str = "") -> bytes:
+    xml = (f'<?xml version="1.0" encoding="UTF-8"?><w:document {W_NS} '
+           f'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">'
+           f'{extra}<w:body>{body_xml}</w:body></w:document>')
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("word/document.xml", xml)
+    return buf.getvalue()
+
+
+def para(*runs: str) -> str:
+    return "<w:p>" + "".join(f"<w:r><w:t>{r}</w:t></w:r>" for r in runs) + "</w:p>"
+
+
+class DocxConversion(unittest.TestCase):
+    def setUp(self):
+        self._t = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._t.name)
+
+    def tearDown(self):
+        self._t.cleanup()
+
+    def test_paragraphs_runs_tabs_breaks(self):
+        raw = make_docx(
+            para("Olá, ", "mundo") + "<w:p/><w:p/><w:p/>" + para("Segundo") +
+            "<w:p><w:r><w:t>a</w:t><w:tab/><w:t>b</w:t><w:br/><w:t>c</w:t></w:r></w:p>")
+        self.assertEqual(sd.docx_to_text(raw), "Olá, mundo\n\nSegundo\na\tb\nc")
+
+    def test_tables_deleted_text_and_textboxes(self):
+        body = (
+            "<w:tbl><w:tr><w:tc>" + para("A") + "</w:tc><w:tc>" + para("B") + "</w:tc></w:tr></w:tbl>"
+            "<w:p><w:r><w:t>vivo</w:t></w:r><w:del><w:r><w:delText>morto</w:delText></w:r></w:del>"
+            "<mc:AlternateContent><mc:Choice><w:r><w:t>duplicado</w:t></w:r></mc:Choice></mc:AlternateContent></w:p>"
+        )
+        self.assertEqual(sd.docx_to_text(make_docx(body)), "A\tB\nvivo")
+
+    def test_invalid_and_dangerous_docx(self):
+        with self.assertRaises(ValueError):
+            sd.docx_to_text(b"isto nao e um zip")
+        with self.assertRaises(ValueError):
+            sd.docx_to_text(b"PK\x03\x04" + b"\0" * 30)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("word/document.xml", '<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]><w:document/>')
+        with self.assertRaises(ValueError):
+            sd.docx_to_text(buf.getvalue())
+
+    def test_zip_with_docx_is_converted_before_building(self):
+        files = {}
+        for n in (1, 2):
+            files[f"Obra/eng/prompt/{n}.docx"] = make_docx(para(f"pedido {n}"))
+            files[f"Obra/eng/output/{n}.docx"] = make_docx(para(f"capitulo {n}", "!"))
+        files["Obra/eng/prompt/3.txt"] = "pedido 3"              # mistura de .txt e .docx
+        files["Obra/eng/output/3.txt"] = "capitulo 3"
+        z = make_zip(self.tmp, files)
+        out = self.tmp / "out"
+        self.assertEqual(sd.main([str(z), "-y", "-o", str(out), "-m", "flat"]), 0)
+        rows = [json.loads(l) for l in (out / "train.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([r["messages"][1]["content"] for r in rows], ["capitulo 1!", "capitulo 2!", "capitulo 3"])
+        saved = sorted(p.relative_to(out / "txt_convertidos").as_posix() for p in (out / "txt_convertidos").rglob("*.txt"))
+        self.assertEqual(saved, ["Obra/eng/output/1.txt", "Obra/eng/output/2.txt",
+                                 "Obra/eng/prompt/1.txt", "Obra/eng/prompt/2.txt"])
+        self.assertEqual((out / "txt_convertidos/Obra/eng/output/1.txt").read_text(encoding="utf-8"), "capitulo 1!\n")
+
+    def test_no_save_txt_txt_wins_over_docx_and_junk(self):
+        files = {
+            "a_prompt.txt": "p-txt", "a_prompt.docx": make_docx(para("p-docx")),
+            "a_output.docx": make_docx(para("o-docx")),
+            "~$a_output.docx": b"lock", "antigo_prompt.doc": b"\xd0\xcf",
+            "b_prompt.docx": b"quebrado", "b_output.txt": "x",
+        }
+        works, rep = load(make_zip(self.tmp, files))
+        self.assertEqual([(c.prompt, c.output) for c in works[0].chapters], [("p-txt", "o-docx")])
+        self.assertEqual(sum("não pôde ser convertido" in w for w in rep.warnings), 1)
+        self.assertEqual(sum(".doc (formato antigo" in w for w in rep.warnings), 1)
+        out = self.tmp / "o"
+        sd.main([str(make_zip(self.tmp, files, "x.zip")), "-y", "-o", str(out), "--no-save-txt"])
+        self.assertFalse((out / "txt_convertidos").exists())
+
+
 class Building(unittest.TestCase):
     def work(self, n=4, size=70):
         chs = [sd.Chapter((1, (i,), ""), f"prompt {i}", "x" * size, str(i)) for i in range(1, n + 1)]
