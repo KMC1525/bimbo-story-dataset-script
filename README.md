@@ -43,6 +43,15 @@ Pastas de **idioma**, de **papel** (`prompt/`, `output/`) e de **faixa de capít
 - **Faixas de capítulos** (`ch1-10/`, `ch10-20/`…) da mesma obra são unidas numa história contínua, ordenadas pela faixa e depois pelo número (`--no-merge-ranges` mantém cada faixa separada). Se duas faixas repetirem o mesmo capítulo (ex.: o 10 em ambas), ele entra duas vezes — remova o duplicado do zip.
 - Prompt e output de um capítulo precisam estar no mesmo idioma (a pasta de idioma vale para os dois).
 
+## ID da obra
+
+Cada obra (a pasta do título) tem um **`work_id`** estável: o nome da pasta em minúsculas, sem acentos e com hífens (`My Mexican GF Mom` → `my-mexican-gf-mom`; uma pasta já numérica como `10482` fica `10482`). Todos os idiomas da mesma obra compartilham o mesmo ID. Se duas obras diferentes gerarem o mesmo ID, é acrescentado um hash curto do caminho (`my-fic-3fa91c`). Cada linha do JSONL traz, no topo (mesmo com `--no-meta`):
+
+- `work_id` — o ID da obra;
+- `id` — ID do exemplo: `<work_id>.<idioma>.c<cap>` (ex.: `my-mexican-gf-mom.pt-BR.c001-006`; modo `chapter`/`flat`: `….c004`).
+
+O título original fica em `meta.title`, e `dataset_info.json` lista todas as obras com seus IDs.
+
 ## Modos (`-m`)
 
 | Modo | O que gera | Quando usar |

@@ -178,6 +178,35 @@ class LanguageLayouts(unittest.TestCase):
         if rec:
             self.assertEqual(rec["meta"]["language"], "pt-BR")
 
+    def test_work_id_is_shared_across_languages_and_unique_per_work(self):
+        z = self.bimbo({
+            "bimbo-story/ch1-10/original/modern/10482/eng/prompt/1.txt": "p",
+            "bimbo-story/ch1-10/original/modern/10482/eng/output/1.txt": "o",
+            "bimbo-story/ch1-10/other/My Fic/eng/prompt/1.txt": "p",   # mesmo título, outro caminho
+            "bimbo-story/ch1-10/other/My Fic/eng/output/1.txt": "o",
+        })
+        works, _ = load(z)
+        sd.assign_work_ids(works)
+        ids = {(w.path, w.name, w.language): w.work_id for w in works}
+        a = {v for k, v in ids.items() if k[:2] == (("original", "modern"), "My Fic")}
+        b = {v for k, v in ids.items() if k[:2] == (("other",), "My Fic")}
+        self.assertEqual(len(a), 1)                      # en/es/pt-BR compartilham o ID
+        self.assertEqual(len(b), 1)
+        self.assertNotEqual(a, b)                        # colisão resolvida com hash
+        self.assertTrue(next(iter(a)).startswith("my-fic-"))
+        self.assertIn("10482", ids.values())             # pasta já é um ID: preservada
+
+    def test_rows_carry_ids(self):
+        out = self.tmp / "ids"
+        sd.main([str(self.bimbo()), "-y", "-o", str(out), "-m", "chapter", "--no-meta"])
+        rows = [json.loads(l) for l in (out / "pt-br" / "train.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([r["id"] for r in rows],
+                         [f"my-fic.pt-BR.c{n:03d}" for n in (1, 2, 3, 4)])
+        self.assertTrue(all(r["work_id"] == "my-fic" for r in rows))
+        self.assertNotIn("meta", rows[0])
+        info = json.loads((out / "dataset_info.json").read_text(encoding="utf-8"))
+        self.assertEqual({w["work_id"] for w in info["works"]}, {"my-fic"})
+
     def test_no_split_and_language_filter(self):
         z = self.bimbo()
         out = self.tmp / "o2"

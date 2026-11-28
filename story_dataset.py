@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import math
 import os
@@ -269,6 +270,7 @@ class Work:
     chapters: list[Chapter] = field(default_factory=list)
     language: str = ""  # "" = não identificado
     path: tuple = ()  # pastas acima da obra (ex.: ('original', 'modern'))
+    work_id: str = ""  # ID estável da obra (igual em todos os idiomas); veja assign_work_ids
 
     @property
     def label(self) -> str:
@@ -277,7 +279,31 @@ class Work:
     @property
     def group(self) -> tuple:
         """Mesma obra em idiomas diferentes = mesmo grupo (usado para não vazar traduções na validação)."""
-        return (self.path, self.name)
+        return self.work_id or (self.path, self.name)
+
+
+def slugify(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", fold(text)).strip("-")
+
+
+def assign_work_ids(works: list[Work]) -> None:
+    """
+    Cada obra (pasta do título) é um ID: o nome da pasta em minúsculas, sem acentos e com hífens
+    ('My Mexican GF Mom' -> 'my-mexican-gf-mom'; '10482' -> '10482'). Todos os idiomas da mesma obra
+    compartilham o ID. Se duas obras diferentes gerarem o mesmo ID, acrescenta um hash curto do caminho.
+    """
+    def base(w: Work) -> str:
+        return slugify(w.name) or "obra"
+
+    owners: dict[str, set] = {}
+    for w in works:
+        owners.setdefault(base(w), set()).add((w.path, w.name))
+    for w in works:
+        b = base(w)
+        if len(owners[b]) > 1:
+            digest = hashlib.sha1("/".join(w.path + (w.name,)).encode("utf-8")).hexdigest()[:6]
+            b = f"{b}-{digest}"
+        w.work_id = b
 
 
 @dataclass
@@ -411,7 +437,7 @@ def build_records(work: Work, cfg: Config, report: Report) -> list[dict]:
         msgs = _messages(cfg.system, pairs)
         tokens = sys_t + sum(cost[first : last + 1])
         meta = {
-            "work": work.name,
+            "title": work.name,
             "language": work.language or None,
             "path": list(work.path),
             "source": work.source,
@@ -419,7 +445,10 @@ def build_records(work: Work, cfg: Config, report: Report) -> list[dict]:
             "total_chapters": n,
             "approx_tokens": tokens,
         }
-        return {"messages": msgs, "meta": meta}
+        a, b = meta["chapters"]
+        span = f"c{a:03d}" if a == b else f"c{a:03d}-{b:03d}"
+        rid = f"{work.work_id}.{work.language or 'und'}.{span}"
+        return {"id": rid, "work_id": work.work_id, "messages": msgs, "meta": meta}
 
     records: list[dict] = []
     if cfg.mode == "work":
@@ -450,12 +479,14 @@ def build_records(work: Work, cfg: Config, report: Report) -> list[dict]:
 
 def render(rec: dict, cfg: Config) -> dict:
     msgs = rec["messages"]
+    head = {"id": rec["id"], "work_id": rec["work_id"]}
     if cfg.fmt == "messages":
         out = {"messages": msgs}
     elif cfg.fmt == "sharegpt":
         out = {"conversations": [{"from": SHAREGPT_ROLES[m["role"]], "value": m["content"]} for m in msgs]}
     else:  # prompt-completion (conversacional, padrão do TRL)
         out = {"prompt": msgs[:-1], "completion": msgs[-1:]}
+    out = {**head, **out}
     if cfg.meta:
         out["meta"] = rec["meta"]
     return out
@@ -669,11 +700,12 @@ def print_detection(works: list[Work], report: Report) -> None:
         print(bold("Detectado:"))
     labels = [w.label for w in works]
     width = min(max([len(x) for x in labels] + [8]), 50)
+    print(dim(f"  {'ID da obra':<30} {'Título [idioma]':<{width}}"))
     for w, label in zip(works, labels):
         chars = sum(len(c.prompt) + len(c.output) for c in w.chapters)
         first, last = w.chapters[0].label, w.chapters[-1].label
         where = dim(f"  {'/'.join(w.path)}") if w.path else ""
-        print(f"  • {label[:width]:<{width}}  {len(w.chapters):>4} cap.  ({first} → {last})  {fmt_int(chars)} caracteres{where}")
+        print(f"  • {w.work_id[:30]:<30} {label[:width]:<{width}}  {len(w.chapters):>4} cap.  ({first} → {last})  {fmt_int(chars)} caracteres{where}")
     langs = sorted({w.language or "?" for w in works})
     if works and langs != ["?"]:
         print(dim(f"  idiomas: {', '.join(langs)}"))
@@ -716,6 +748,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         works.extend(found)
 
+    assign_work_ids(works)
     if not works:
         print_detection([], report)
         if report.txt_files == 0:
@@ -839,6 +872,11 @@ def main(argv: list[str] | None = None) -> int:
             "chars_per_token": cfg.chars_per_token, "val": val, "seed": args.seed,
             "split_languages": split_langs,
         },
+        "works": [
+            {"work_id": w.work_id, "title": w.name, "language": w.language or None,
+             "path": list(w.path), "chapters": len(w.chapters), "source": w.source}
+            for w in works
+        ],
         "parts": {},
         "warnings": report.warnings,
     }
